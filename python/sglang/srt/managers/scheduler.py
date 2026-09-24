@@ -504,10 +504,11 @@ TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 
 STEP_MAX_US = 2_000_000
-# Min wall-clock between load publishes on the stalled no-batch path, which
-# spins on_idle without sleeping. Bounds the O(queue) get_loads for both the
-# DP-balancing writer and the router-facing socket.
-LOAD_STALL_REFRESH_S = 0.05
+# Min wall-clock between load publishes on the spinning paths of on_idle (the
+# stalled no-batch path and the fully-idle path). Both spin without sleeping,
+# so this bounds the O(queue) get_loads for the DP-balancing writer and the
+# router-facing socket instead of letting them run once per loop pass.
+LOAD_SPIN_REFRESH_S = 0.05
 
 
 @dataclasses.dataclass(frozen=True)
@@ -560,9 +561,10 @@ class Scheduler(
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
-    # Class-level default so on_idle's stall gate works even if a fork
-    # overrides init_load_publisher (which would otherwise not set it).
-    _last_stall_publish_ts: float = float("-inf")
+    # Class-level defaults so on_idle's publish gate works even if a fork
+    # overrides init_load_publisher (which would otherwise not set them).
+    _last_spin_publish_ts: float = float("-inf")
+    _was_fully_idle: bool = False
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
@@ -1021,6 +1023,17 @@ class Scheduler(
         except Exception as e:
             logger.warning("load snapshot publish failed: %s", e)
             return None
+
+    def publish_spinning_load(self) -> None:
+        """Publish a load snapshot to both sinks from a spinning path."""
+        snapshot = self.publish_load_snapshot(force=True)
+        self.load_publisher.publish_load_stat(
+            self.load_inquirer.get_loads, force=True, snapshot=snapshot
+        )
+
+    def mark_engine_busy(self) -> None:
+        """Record that the engine processed a batch or left the fully-idle state."""
+        self._was_fully_idle = False
 
     def init_tokenizer(self):
         server_args = self.server_args
@@ -6606,6 +6619,7 @@ class Scheduler(
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         self.deferred_responses.stream_released()
+        self.mark_engine_busy()
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
@@ -6846,15 +6860,13 @@ class Scheduler(
         # O(queue) get_loads for both sinks; the fully-idle publish runs
         # post-flush below.
         fully_idle = self.is_fully_idle()
+        now = time.monotonic()
         if not fully_idle:
+            self.mark_engine_busy()
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
-            now = time.monotonic()
-            if now - self._last_stall_publish_ts >= LOAD_STALL_REFRESH_S:
-                self._last_stall_publish_ts = now
-                snapshot = self.publish_load_snapshot(force=True)
-                self.load_publisher.publish_load_stat(
-                    self.load_inquirer.get_loads, force=True, snapshot=snapshot
-                )
+            if now - self._last_spin_publish_ts >= LOAD_SPIN_REFRESH_S:
+                self._last_spin_publish_ts = now
+                self.publish_spinning_load()
             if (
                 self.enable_hicache_storage
                 or self.disaggregation_mode != DisaggregationMode.NULL
@@ -6890,11 +6902,12 @@ class Scheduler(
         self.new_token_ratio_tracker.reset()
 
         # Fully-idle publish, post-flush so the gauge reflects compacted KV.
-        # Forced (immediate) so the busy->idle transition is never delayed.
-        snapshot = self.publish_load_snapshot(force=True)
-        self.load_publisher.publish_load_stat(
-            self.load_inquirer.get_loads, force=True, snapshot=snapshot
-        )
+        if not self._was_fully_idle or (
+            now - self._last_spin_publish_ts >= LOAD_SPIN_REFRESH_S
+        ):
+            self._last_spin_publish_ts = now
+            self.publish_spinning_load()
+        self._was_fully_idle = True
 
         if self.deferred_responses.has_pending():
             # Held responses are released by polling, not by a socket event:
